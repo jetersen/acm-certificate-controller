@@ -14,10 +14,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/config"
 	corev1 "k8s.io/api/core/v1"
 	networking "k8s.io/api/networking/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
@@ -32,10 +34,17 @@ import (
 // IngressReconciler injects ACM certificate annotations into ALB-enabled Ingress objects by finding a matching SSL-containing Secret.
 type IngressReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	Scheme    *runtime.Scheme
+	awsRegion string
 }
 
 func (r *IngressReconciler) SetupWithManager(mgr ctrl.Manager) error {
+
+	cfg, err := config.LoadDefaultConfig(context.Background())
+	if err != nil {
+		return fmt.Errorf("load AWS configuration for Ingress decoration: %w", err)
+	}
+	r.awsRegion = cfg.Region
 
 	// Index the type field on Secrets so we can filter these efficiently.
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &corev1.Secret{}, "type", func(rawObj client.Object) []string {
@@ -194,9 +203,18 @@ func (r *IngressReconciler) FindCertificateArnForHost(secrets []corev1.Secret, h
 
 	for _, secret := range secrets {
 
-		// Secret must have an ARN annotation, otherwise ignore it.
-		certificateArn, ok := secret.Annotations[global.AGENT_CERTIFICATE_ARN_ANNOTATION]
-		if !ok || certificateArn == "" {
+		certificateARN := secret.Annotations[global.AGENT_CERTIFICATE_ARN_ANNOTATION]
+		regions, err := certificateRegions(secret.Annotations[global.AGENT_CERTIFICATE_REGION_ANNOTATION], r.awsRegion)
+		if err != nil {
+			continue
+		}
+		if len(regions) > 1 {
+			if !slices.Contains(regions, r.awsRegion) {
+				continue
+			}
+			certificateARN = certificateARNForRegion(secret.Annotations, r.awsRegion)
+		}
+		if certificateARN == "" {
 			continue
 		}
 
@@ -219,7 +237,7 @@ func (r *IngressReconciler) FindCertificateArnForHost(secrets []corev1.Secret, h
 
 		domainNames := trimSpaceFromSliceElements(strings.Split(domainNamesAnnotation, ","))
 		if containsStringIgnoringCase(domainNames, hostName) || containsStringIgnoringCase(domainNames, wildcardHostName) {
-			return certificateArn, nil
+			return certificateARN, nil
 		}
 
 	}

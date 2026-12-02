@@ -14,6 +14,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 
 	cm "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	"github.com/pkg/errors"
@@ -23,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"Validitron/k8s-acm-certificate-agent/global"
@@ -37,11 +39,35 @@ type CertificateReconciler struct {
 }
 
 func (r *CertificateReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &cm.Certificate{}, "spec.secretName", func(obj client.Object) []string {
+		return []string{obj.(*cm.Certificate).Spec.SecretName}
+	}); err != nil {
+		return err
+	}
 	// Tells the controller which object type this reconciler will handle.
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&cm.Certificate{}).
+		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.certificateForSecret)).
 		WithLogConstructor(buildLogConstructor(mgr, "certificate-reconciler", "cert-manager.io", "certificate")). // When multiple controllers running with a single manager, the log auto-constructor does not work. Therefore we must do manually.
 		Complete(r)
+}
+
+func (r *CertificateReconciler) certificateForSecret(ctx context.Context, secret client.Object) []ctrl.Request {
+	owner := secret.GetAnnotations()[global.AGENT_INHERITS_FROM_ANNOTATION]
+	if owner == "" {
+		return nil
+	}
+	var certificates cm.CertificateList
+	if err := r.List(ctx, &certificates, client.InNamespace(secret.GetNamespace()), client.MatchingFields{"spec.secretName": secret.GetName()}); err != nil {
+		log.FromContext(ctx).Error(err, "Find Certificate for managed Secret")
+		return nil
+	}
+	for _, certificate := range certificates.Items {
+		if string(certificate.UID) == owner {
+			return []ctrl.Request{{NamespacedName: client.ObjectKeyFromObject(&certificate)}}
+		}
+	}
+	return nil
 }
 
 func (r *CertificateReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -167,24 +193,23 @@ func (r *CertificateReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, nil
 	}
 
-	// If the secret is marked as agent enabled and managed by this certificate...
 	if secretAgentEnabled && secretIsManagedByThisCertificate {
-
-		// Check to see if the secret as a certificateARN that we can cache (in case the secret is accidentally deleted.)
-		secretCertificateArn, ok := secret.Annotations[global.AGENT_CERTIFICATE_ARN_ANNOTATION]
-		if ok && secretCertificateArn != "" && certificate.Annotations[global.AGENT_CERTIFICATE_ARN_ANNOTATION] != secretCertificateArn {
-
-			log.Info("Persisting ACM certificate ARN back to Certificate...")
-			certificate.Annotations[global.AGENT_CERTIFICATE_ARN_ANNOTATION] = secretCertificateArn
+		if copyCertificateARNs(certificate.Annotations, secret.Annotations) {
 			if err := r.Update(ctx, certificate); err != nil {
-				return ctrl.Result{RequeueAfter: defaultRequeueLatency}, errors.Wrap(err, "Could not add annotation to Certificate.")
+				return ctrl.Result{}, errors.Wrap(err, "cache ACM certificate ARNs")
 			}
-
-		} else {
-			// Otherwise, nothing to do.
-			log.Info("Secret is configured for agent management: nothing to do.")
 		}
 
+		region := secret.Annotations[global.AGENT_CERTIFICATE_REGION_ANNOTATION]
+		desiredRegion := certificate.Annotations[global.AGENT_CERTIFICATE_REGION_ANNOTATION]
+		if region != desiredRegion {
+			if desiredRegion == "" {
+				delete(secret.Annotations, global.AGENT_CERTIFICATE_REGION_ANNOTATION)
+			} else {
+				secret.Annotations[global.AGENT_CERTIFICATE_REGION_ANNOTATION] = desiredRegion
+			}
+			return ctrl.Result{}, r.Update(ctx, secret)
+		}
 		return ctrl.Result{}, nil
 	}
 
@@ -214,10 +239,29 @@ func (r *CertificateReconciler) GetSecret(certificate *cm.Certificate) (*corev1.
 	return secret, nil
 }
 
+func isCertificateARNAnnotation(key string) bool {
+	return key == global.AGENT_CERTIFICATE_ARN_ANNOTATION || strings.HasPrefix(key, regionalARNPrefix)
+}
+
+func copyCertificateARNs(destination, source map[string]string) bool {
+	changed := false
+	for key, value := range source {
+		if isCertificateARNAnnotation(key) && value != "" && destination[key] != value {
+			destination[key] = value
+			changed = true
+		}
+	}
+	return changed
+}
+
 func (r *CertificateReconciler) DeleteSecretManagementAnnotations(secret *corev1.Secret) error {
 	delete(secret.Annotations, global.AGENT_ENABLED_ANNOTATION)
 	delete(secret.Annotations, global.AGENT_INHERITS_FROM_ANNOTATION)
-	delete(secret.Annotations, global.AGENT_CERTIFICATE_ARN_ANNOTATION)
+	for key := range secret.Annotations {
+		if isCertificateARNAnnotation(key) {
+			delete(secret.Annotations, key)
+		}
+	}
 	delete(secret.Annotations, global.AGENT_CERTIFICATE_EXPIRY_DATE_ANNOTATION)
 	delete(secret.Annotations, global.AGENT_CERTIFICATE_SERIAL_NUMBER_ANNOTATION)
 	delete(secret.Annotations, global.AGENT_CERTIFICATE_REGION_ANNOTATION)
@@ -226,14 +270,14 @@ func (r *CertificateReconciler) DeleteSecretManagementAnnotations(secret *corev1
 }
 
 func (r *CertificateReconciler) AddSecretManagementAnnotations(secret *corev1.Secret, certificate *cm.Certificate) error {
+	if secret.Annotations == nil {
+		secret.Annotations = make(map[string]string)
+	}
 	secret.Annotations[global.AGENT_ENABLED_ANNOTATION] = "true"
 	secret.Annotations[global.AGENT_INHERITS_FROM_ANNOTATION] = string(certificate.UID)
 
-	// Propagate cached ARN to Secret (e.g. in case Secret was manually deleted in order to trigger a cert-manager reissue...)
-	certificateArn, ok := certificate.Annotations[global.AGENT_CERTIFICATE_ARN_ANNOTATION]
-	if ok && certificateArn != "" {
-		secret.Annotations[global.AGENT_CERTIFICATE_ARN_ANNOTATION] = certificateArn
-	}
+	// Restore cached regional ARNs when cert-manager recreates the Secret.
+	copyCertificateARNs(secret.Annotations, certificate.Annotations)
 
 	// Propagate region annotation to Secret
 	certificateRegions, ok := certificate.Annotations[global.AGENT_CERTIFICATE_REGION_ANNOTATION]

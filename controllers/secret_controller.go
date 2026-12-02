@@ -17,12 +17,14 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/acm"
 	"github.com/aws/aws-sdk-go-v2/service/acm/types"
@@ -30,6 +32,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -41,18 +44,17 @@ import (
 // SecretReconciler uploads and synchronizes SSL certificates contained in K8S Secrets with ACM.
 type SecretReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	Scheme        *runtime.Scheme
+	loadAWSConfig func(context.Context) (aws.Config, error)
 }
 
 type CertificateDetails struct {
-	SecretName     *string
-	Namespace      *string
-	Certificate    *CertificateWrapper
-	Intermediates  []*CertificateWrapper
-	CA             *CertificateWrapper
-	PrivateKey     []byte
-	CertificateArn *string
-	CreatedAt      *string
+	SecretName    *string
+	Namespace     *string
+	Certificate   *CertificateWrapper
+	Intermediates []*CertificateWrapper
+	CA            *CertificateWrapper
+	PrivateKey    []byte
 }
 
 type CertificateWrapper struct {
@@ -60,11 +62,37 @@ type CertificateWrapper struct {
 	x509 *x509.Certificate
 }
 
-type SecretAnnotations struct {
-	CertificateArn string
-	SerialNumber   string
-	ExpiryDate     string
-	DomainNames    string
+const regionalARNPrefix = global.AGENT_CERTIFICATE_ARN_ANNOTATION + "."
+
+func certificateRegions(annotation, defaultRegion string) ([]string, error) {
+	if strings.TrimSpace(annotation) == "" {
+		return []string{defaultRegion}, nil
+	}
+
+	var regions []string
+	seen := make(map[string]bool)
+	for _, value := range strings.Split(annotation, ",") {
+		region := strings.TrimSpace(value)
+		if len(validation.IsDNS1123Label(region)) != 0 || len(validation.IsQualifiedName(regionalARNPrefix+region)) != 0 {
+			return nil, fmt.Errorf("invalid ACM region %q in region annotation", value)
+		}
+		if !seen[region] {
+			regions = append(regions, region)
+			seen[region] = true
+		}
+	}
+	return regions, nil
+}
+
+func certificateARNForRegion(annotations map[string]string, region string) string {
+	for _, key := range []string{global.AGENT_CERTIFICATE_ARN_ANNOTATION, regionalARNPrefix + region} {
+		value := annotations[key]
+		parsed, err := arn.Parse(value)
+		if err == nil && parsed.Service == "acm" && parsed.Region == region && strings.HasPrefix(parsed.Resource, "certificate/") {
+			return value
+		}
+	}
+	return ""
 }
 
 func (r *SecretReconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -139,178 +167,138 @@ func (r *SecretReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, nil
 	}
 
-	// Set up AWS connection.
-	// The AWS go library automatically retrieves region, service account-linked role ARN and web identity token from environment variables. See https://aws.github.io/aws-sdk-go-v2/docs/configuring-sdk/
-	// These will be automatically set for the pod in which the operator is running as long as the K8s service account is configured appropriately, see the project README and optionally https://docs.aws.amazon.com/eks/latest/userguide/specify-service-account-role.html
-	cfg, err := config.LoadDefaultConfig(context.TODO())
+	loadConfig := r.loadAWSConfig
+	if loadConfig == nil {
+		loadConfig = func(ctx context.Context) (aws.Config, error) { return config.LoadDefaultConfig(ctx) }
+	}
+	cfg, err := loadConfig(ctx)
 	if err != nil {
-		log.Error(err, "Failed to load AWS configuration.")
+		return ctrl.Result{}, fmt.Errorf("load AWS configuration: %w", err)
+	}
+
+	regions, err := certificateRegions(secret.Annotations[global.AGENT_CERTIFICATE_REGION_ANNOTATION], cfg.Region)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
-
-	// Override region if specified in secret annotation.
-	if region := strings.TrimSpace(secret.Annotations[global.AGENT_CERTIFICATE_REGION_ANNOTATION]); region != "" {
-		cfg.Region = region
+	if regions[0] == "" {
+		return ctrl.Result{}, errors.New("set an AWS region in the SDK configuration or region annotation")
 	}
 
-	acmClient := acm.NewFromConfig(cfg)
-
-	// Evaluate state...
-
-	shouldImportToACM := false
-	shouldSearchExistingCertificates := false
-
-	// If a certificate ARN annotation exists, see if the certificate exists and matches the serial number. If so, abort (imports to ACM are quota limited.)
-	serialNumber := certificateDetails.Certificate.x509.SerialNumber
-	if certificateDetails.CertificateArn != nil {
-
-		log.Info("Certificate has existing ARN annotation. Verifying...")
-
-		input := acm.DescribeCertificateInput{CertificateArn: certificateDetails.CertificateArn}
-		acmCertificate, err := acmClient.DescribeCertificate(context.TODO(), &input)
-		if err == nil {
-
-			acmCertSerialNumber, ok := new(big.Int).SetString(strings.ReplaceAll(*acmCertificate.Certificate.Serial, ":", ""), 16)
-			// A certificate with the annotated ARN exists, and it matches on serial number, therefore nothing to do.
-			if ok && serialNumber.Cmp(acmCertSerialNumber) == 0 {
-				log.Info("Certificate already exists in ACM.")
-				// An identical certificate with the annotated ARN exists - no import required.
-				shouldImportToACM = false
-			} else {
-				// A certificate with the annotated ARN exists, but it does not match on serial number. (K8s certificate should always override ACM certificate therefore we import it to ACM without further BL required.)
-				shouldImportToACM = true
-			}
-
-			certificateDetails.CreatedAt = r.GetACMCertificateTag(acmClient, acmCertificate.Certificate.CertificateArn, "tron/createdAt")
-		} else {
-			if strings.Contains(err.Error(), "(ResourceNotFoundException)") {
-
-				// Certificate does not exist in ACM, therefore reset ARN annotation.
-				certificateDetails.CertificateArn = nil
-
-				// We should nevertheless check to see if another ACM certificate matches...
-				shouldSearchExistingCertificates = true
-
-			} else {
-				log.Error(err, "ACM certificate lookup failed.")
-				return ctrl.Result{RequeueAfter: defaultRequeueLatency}, err
-			}
+	before := secret.DeepCopy()
+	var syncErrors []error
+	for i, region := range regions {
+		regionalConfig := cfg
+		regionalConfig.Region = region
+		acmClient := acm.NewFromConfig(regionalConfig)
+		existingARN := certificateARNForRegion(before.Annotations, region)
+		trackRegionalARN := len(regions) > 1 || before.Annotations[regionalARNPrefix+region] != ""
+		// Preserve the legacy ARN even if its first regional reconcile fails
+		// after another region has taken over the legacy annotation.
+		if trackRegionalARN && existingARN != "" {
+			secret.Annotations[regionalARNPrefix+region] = existingARN
 		}
-	} else {
-		shouldSearchExistingCertificates = true
-	}
-
-	if shouldSearchExistingCertificates {
-
-		// See if any existing ACM certificates are the current certificate. (ACM does not guard against duplicate certificate import, so we must do it manually.)
-		domainName := certificateDetails.Certificate.x509.Subject.CommonName // ACM extracts domain from subject.CN
-		domainMatches, err := r.FindACMCertificatesByDomain(acmClient, domainName)
+		certificateARN, err := r.syncCertificate(ctx, acmClient, certificateDetails, existingARN)
 		if err != nil {
-			log.Error(err, "Failed to enumerate existing ACM certificates.")
-			return ctrl.Result{}, err
+			syncErrors = append(syncErrors, fmt.Errorf("sync certificate in %s: %w", region, err))
+			continue
 		}
 
-		// Assume we will need to import the certificate, unless we now find a match.
-		shouldImportToACM = true
+		// Track the regional ARN after fan-out, including when a list is reduced to one region.
+		if trackRegionalARN {
+			secret.Annotations[regionalARNPrefix+region] = certificateARN
+		}
+		if i == 0 {
+			secret.Annotations[global.AGENT_CERTIFICATE_ARN_ANNOTATION] = certificateARN
+			leaf := certificateDetails.Certificate.x509
+			secret.Annotations[global.AGENT_CERTIFICATE_SERIAL_NUMBER_ANNOTATION] = r.FormatX509SerialNumber(leaf.SerialNumber)
+			secret.Annotations[global.AGENT_CERTIFICATE_EXPIRY_DATE_ANNOTATION] = leaf.NotAfter.Format(time.RFC3339)
+			secret.Annotations[global.AGENT_CERTIFICATE_DOMAIN_NAMES_ANNOTATION] = strings.Join(r.ExtractCertificateDomains(leaf), ", ")
+		}
+	}
 
-		for _, acmCertificate := range domainMatches {
-			acmCertSerialNumber, ok := new(big.Int).SetString(strings.ReplaceAll(*acmCertificate.Certificate.Serial, ":", ""), 16)
-			if ok && serialNumber.Cmp(acmCertSerialNumber) == 0 {
-				certificateDetails.CertificateArn = acmCertificate.Certificate.CertificateArn
-				shouldImportToACM = false
-				break
+	if !maps.Equal(before.Annotations, secret.Annotations) {
+		patch := client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})
+		if err := r.Patch(ctx, secret, patch); err != nil {
+			syncErrors = append(syncErrors, fmt.Errorf("persist ACM annotations: %w", err))
+		}
+	}
+	return ctrl.Result{}, errors.Join(syncErrors...)
+}
+
+func (r *SecretReconciler) syncCertificate(ctx context.Context, acmClient *acm.Client, details CertificateDetails, existingARN string) (string, error) {
+	leaf := details.Certificate.x509
+	matchesSerial := func(certificate *types.CertificateDetail) bool {
+		serial, ok := new(big.Int).SetString(strings.ReplaceAll(aws.ToString(certificate.Serial), ":", ""), 16)
+		return ok && leaf.SerialNumber.Cmp(serial) == 0
+	}
+
+	var certificateARN *string
+	var createdAt *string
+	if existingARN != "" {
+		result, err := acmClient.DescribeCertificate(ctx, &acm.DescribeCertificateInput{CertificateArn: aws.String(existingARN)})
+		var notFound *types.ResourceNotFoundException
+		switch {
+		case err == nil:
+			if matchesSerial(result.Certificate) {
+				return existingARN, nil
+			}
+			certificateARN = aws.String(existingARN)
+			createdAt = r.GetACMCertificateTag(ctx, acmClient, certificateARN, "tron/createdAt")
+		case !errors.As(err, &notFound):
+			return "", fmt.Errorf("describe %s: %w", existingARN, err)
+		}
+	}
+
+	if certificateARN == nil {
+		// ACM imports have no idempotency token. Look for the current certificate
+		// before creating one in case a previous import succeeded without a Secret write.
+		domain := leaf.Subject.CommonName
+		if domain == "" && len(leaf.DNSNames) > 0 {
+			domain = leaf.DNSNames[0]
+		}
+		matches, err := r.FindACMCertificatesByDomain(ctx, acmClient, domain)
+		if err != nil {
+			return "", fmt.Errorf("find existing certificates: %w", err)
+		}
+		for _, match := range matches {
+			if matchesSerial(match.Certificate) {
+				return aws.ToString(match.Certificate.CertificateArn), nil
 			}
 		}
-
-		// Note that to prevent race/collisions, what we *don't* do here is a search just by domain in case there is more than one Certificate/Secret for a given domain.
-		// This means that existing ACM certificates that match on domain will never be overwritten unless the cluster-arn annotation is set manually.
 	}
 
-	// Import certificate to ACM, if required.
-	// Note that in case of downstream dependencies within AWS, we do not delete old ACM certificates (even if they have expired.)
-	if shouldImportToACM {
-
-		log.Info(fmt.Sprintf("Importing certificate into ACM (Chain: %s)...", r.DescribeCertificateChain(&certificateDetails)))
-
-		importInput := acm.ImportCertificateInput{
-			Certificate:      []byte(certificateDetails.Certificate.PEM),
-			CertificateChain: []byte(*r.CertificateWrapperArrayToPEM(certificateDetails.Intermediates)),
-			PrivateKey:       certificateDetails.PrivateKey,
-		}
-		if certificateDetails.CertificateArn != nil {
-			importInput.CertificateArn = certificateDetails.CertificateArn
-		}
-
-		importResult, err := acmClient.ImportCertificate(context.TODO(), &importInput)
+	tags := r.CreateStandardTagArray(createdAt, *details.Namespace+"/"+*details.SecretName)
+	input := &acm.ImportCertificateInput{
+		Certificate:    []byte(details.Certificate.PEM),
+		PrivateKey:     details.PrivateKey,
+		CertificateArn: certificateARN,
+	}
+	if chain := r.CertificateWrapperArrayToPEM(details.Intermediates); chain != nil {
+		input.CertificateChain = []byte(*chain)
+	}
+	if certificateARN == nil {
+		input.Tags = tags
+	}
+	log.FromContext(ctx).Info("Importing certificate into ACM", "chain", r.DescribeCertificateChain(&details))
+	result, err := acmClient.ImportCertificate(ctx, input)
+	if err != nil {
+		return "", fmt.Errorf("import certificate: %w", err)
+	}
+	importedARN := aws.ToString(result.CertificateArn)
+	if importedARN == "" {
+		return "", errors.New("ACM returned an empty certificate ARN")
+	}
+	if certificateARN != nil {
+		// ACM accepts tags on initial import. Reimports use the tagging API.
+		_, err := acmClient.AddTagsToCertificate(ctx, &acm.AddTagsToCertificateInput{
+			CertificateArn: result.CertificateArn,
+			Tags:           tags,
+		})
 		if err != nil {
-			log.Error(err, "ACM certificate import failed.")
-			return ctrl.Result{RequeueAfter: defaultRequeueLatency}, err
-		}
-
-		certificateDetails.CertificateArn = importResult.CertificateArn
-		namespaceAndResource := *certificateDetails.Namespace + "/" + *certificateDetails.SecretName
-
-		// Tag separately because you can only tag on import when creating (not updating) a certificate.
-		tagInput := acm.AddTagsToCertificateInput{
-			CertificateArn: certificateDetails.CertificateArn,
-			Tags:           r.CreateStandardTagArray(certificateDetails.CreatedAt, namespaceAndResource),
-		}
-		_, tagError := acmClient.AddTagsToCertificate(context.TODO(), &tagInput)
-		if tagError != nil {
-			log.Error(tagError, "ACM certificate tagging failed.")
-			return ctrl.Result{RequeueAfter: defaultRequeueLatency}, tagError
-		}
-
-	}
-
-	shouldUpdateAnnotations := false
-
-	// See if any annotations don't match the values we hold, otherwise no point in updating.
-	annotationSet := SecretAnnotations{
-		CertificateArn: *certificateDetails.CertificateArn,
-		SerialNumber:   r.FormatX509SerialNumber(certificateDetails.Certificate.x509.SerialNumber),
-		ExpiryDate:     certificateDetails.Certificate.x509.NotAfter.Format(global.ISO_8601_FORMAT),
-		DomainNames:    strings.Join(r.ExtractCertificateDomains(certificateDetails.Certificate.x509), ", "),
-	}
-
-	shouldUpdateAnnotations = !r.AnnotationMatches(secret, global.AGENT_CERTIFICATE_ARN_ANNOTATION, annotationSet.CertificateArn) ||
-		!r.AnnotationMatches(secret, global.AGENT_CERTIFICATE_SERIAL_NUMBER_ANNOTATION, annotationSet.SerialNumber) ||
-		!r.AnnotationMatches(secret, global.AGENT_CERTIFICATE_EXPIRY_DATE_ANNOTATION, annotationSet.ExpiryDate) ||
-		!r.AnnotationMatches(secret, global.AGENT_CERTIFICATE_DOMAIN_NAMES_ANNOTATION, annotationSet.DomainNames)
-
-	// Patch annotations if any changes have been detected.
-	if shouldUpdateAnnotations {
-
-		log.Info("Updating Secret annotations...")
-
-		if certificateDetails.CertificateArn == nil {
-			err := errors.New("Certificate ARN update required but no ARN set.")
-			log.Error(err, "Failed to persist ACM certificate ARN back to Secret.")
-			return ctrl.Result{RequeueAfter: defaultRequeueLatency}, err
-		}
-
-		secret.Annotations[global.AGENT_CERTIFICATE_ARN_ANNOTATION] = annotationSet.CertificateArn
-		secret.Annotations[global.AGENT_CERTIFICATE_SERIAL_NUMBER_ANNOTATION] = annotationSet.SerialNumber
-		secret.Annotations[global.AGENT_CERTIFICATE_EXPIRY_DATE_ANNOTATION] = annotationSet.ExpiryDate
-		secret.Annotations[global.AGENT_CERTIFICATE_DOMAIN_NAMES_ANNOTATION] = annotationSet.DomainNames
-
-		err = r.Update(
-			context.TODO(),
-			secret,
-			&client.UpdateOptions{},
-		)
-
-		if err != nil {
-			log.Error(err, "Failed to persist ACM certificate ARN back to Secret.")
-			return ctrl.Result{RequeueAfter: defaultRequeueLatency}, err
+			return "", fmt.Errorf("tag certificate %s: %w", importedARN, err)
 		}
 	}
-
-	if !shouldImportToACM && !shouldUpdateAnnotations {
-		log.Info("Secret evaluation complete: nothing to do.")
-	}
-
-	return ctrl.Result{}, nil
+	return importedARN, nil
 }
 
 func (r *SecretReconciler) ParseCertificateDetails(secret *corev1.Secret) (CertificateDetails, error) {
@@ -372,17 +360,10 @@ func (r *SecretReconciler) ParseCertificateDetails(secret *corev1.Secret) (Certi
 		PrivateKey:    pkBytes,
 	}
 
-	// Retrieve certificate ARN, if set.
-	certificateArn := secret.Annotations[global.AGENT_CERTIFICATE_ARN_ANNOTATION]
-
-	if certificateArn != "" {
-		output.CertificateArn = &certificateArn
-	}
-
 	return *output, nil
 }
 
-func (r *SecretReconciler) FindACMCertificatesByDomain(acmClient *acm.Client, domainName string) ([]*acm.DescribeCertificateOutput, error) {
+func (r *SecretReconciler) FindACMCertificatesByDomain(ctx context.Context, acmClient *acm.Client, domainName string) ([]*acm.DescribeCertificateOutput, error) {
 
 	var output []*acm.DescribeCertificateOutput
 
@@ -392,24 +373,25 @@ func (r *SecretReconciler) FindACMCertificatesByDomain(acmClient *acm.Client, do
 	for {
 		input := acm.ListCertificatesInput{
 			MaxItems: aws.Int32(10),
+			Includes: &types.Filters{KeyTypes: types.KeyAlgorithm("").Values()},
 		}
 		if nextToken != "" {
 			input.NextToken = aws.String(nextToken)
 		}
 
-		listOutput, err := acmClient.ListCertificates(context.TODO(), &input)
+		listOutput, err := acmClient.ListCertificates(ctx, &input)
 		if err != nil {
 			return output, err
 		}
 
 		for _, acmCertificateSummary := range listOutput.CertificateSummaryList {
-			if *acmCertificateSummary.DomainName == domainName {
+			if aws.ToString(acmCertificateSummary.DomainName) == domainName {
 
 				// Retrieve certificate details
 				describeInput := acm.DescribeCertificateInput{
 					CertificateArn: acmCertificateSummary.CertificateArn,
 				}
-				acmCertificate, err := acmClient.DescribeCertificate(context.TODO(), &describeInput)
+				acmCertificate, err := acmClient.DescribeCertificate(ctx, &describeInput)
 				if err != nil {
 					return output, err
 				}
@@ -464,12 +446,12 @@ func (r *SecretReconciler) CertificateWrapperArrayToPEM(wrapperArray []*Certific
 	return &output
 }
 
-func (r *SecretReconciler) GetACMCertificateTag(acmClient *acm.Client, certificateArn *string, tagKey string) *string {
+func (r *SecretReconciler) GetACMCertificateTag(ctx context.Context, acmClient *acm.Client, certificateArn *string, tagKey string) *string {
 
 	input := acm.ListTagsForCertificateInput{
 		CertificateArn: certificateArn,
 	}
-	tags, err := acmClient.ListTagsForCertificate(context.TODO(), &input)
+	tags, err := acmClient.ListTagsForCertificate(ctx, &input)
 	if err != nil {
 		return nil
 	}
@@ -545,10 +527,6 @@ func (r *SecretReconciler) ExtractCertificateDomains(certificate *x509.Certifica
 
 	return certificate.DNSNames
 
-}
-
-func (r *SecretReconciler) AnnotationMatches(secret *corev1.Secret, key string, value string) bool {
-	return secret.Annotations[key] == value
 }
 
 func (r *SecretReconciler) parseCertificatesFromPEM(certBytes []byte) ([]*CertificateWrapper, error) {

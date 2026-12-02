@@ -92,15 +92,9 @@ To enable ACM certificate import, you can place an annotation on either Certific
 
     To enable ACM import for a cert-manager certificate, add the following annotation to its definition:
 
-    `acm-certificate-agent.validitron.io/enabled: 'true'`
+    `acm-certificate-controller.validitron.io/enabled: 'true'`
     
     The Secret containing the actual SSL certificate associated with this Certificate resource will be automatically imported into ACM.
-
-    **Region-specific import for CloudFront:**
-    
-    To import the certificate to a specific AWS region (e.g., us-east-1 for CloudFront), add the following annotation:
-    
-    `acm-certificate-agent.validitron.io/region: 'us-east-1'`
 
 - **Secrets (core/Secret)**
 
@@ -108,15 +102,23 @@ To enable ACM certificate import, you can place an annotation on either Certific
 
     To enable ACM import for a SSL certificate, add the following annotation to its definition:
 
-    `acm-certificate-agent.validitron.io/enabled: 'true'`
+    `acm-certificate-controller.validitron.io/enabled: 'true'`
     
     Set the value to false to disable ACM import. Any existing ACM certificates will *not* be removed.
 
-    **Region-specific import for CloudFront:**
-    
-    To import the certificate to a specific AWS region (e.g., us-east-1 for CloudFront), add the following annotation:
-    
-    `acm-certificate-agent.validitron.io/region: 'us-east-1'`
+For either resource, omit the region annotation to use the controller's default AWS region, or set one or more comma-separated regions:
+
+```yaml
+metadata:
+  annotations:
+    acm-certificate-controller.validitron.io/enabled: "true"
+    acm-certificate-controller.validitron.io/region: "eu-west-1,us-east-1"
+```
+
+The example imports one certificate into both regions in the controller's AWS account. Use the `us-east-1` ARN for a CloudFront viewer certificate and the load balancer's regional ARN for TLS on that load balancer. The controller's AWS role needs ACM permissions in each target region.
+
+Each destination keeps its own ARN on renewal. The existing `certificate-arn` annotation reports the first listed region, and `certificate-arn.<region>` records each regional ARN. Adding a region reuses the legacy ARN for its original region. Removing a region stops syncing there and retains its ACM certificate and recorded regional ARN. Optional ALB Ingress decoration selects the controller's AWS region when a Secret targets multiple regions.
+
 <br/>
 
 ### Core function 2: Automating explicit ALB ingress ACM certificate assignment
@@ -129,7 +131,7 @@ To enable ACM certificate import, you can place an annotation on either Certific
 
 If you want to *explicitly* assign an SSL certificate to an ALB Ingress (networking.k8s.io/Ingress), add the following annotation to its definition:
 
-`acm-certificate-agent.validitron.io/enabled: 'true'`
+`acm-certificate-controller.validitron.io/enabled: 'true'`
 
 An `alb.ingress.kubernetes.io/certificate-arn` annotation corresponding to a compatible SSL certificate will be added to the definition provided that the following preconditions are satisfied:
 - The Ingress is marked as using ALB with the annotation `kubernetes.io/ingress.class: 'alb'`.
@@ -180,16 +182,17 @@ More information can be found via the [Kubebuilder Documentation](https://book.k
 
 To support internal book-keeping, the agent automatically adds annotations to managed Secret objects. These should not be modified.
 
-- `acm-certificate-agent.validitron.io/certificate-arn`
-- `acm-certificate-agent.validitron.io/domains`
-- `acm-certificate-agent.validitron.io/expires`
-- `acm-certificate-agent.validitron.io/inherits-from`
-- `acm-certificate-agent.validitron.io/serial-number`
+- `acm-certificate-controller.validitron.io/certificate-arn`
+- `acm-certificate-controller.validitron.io/certificate-arn.<region>` (multi-region imports)
+- `acm-certificate-controller.validitron.io/domains`
+- `acm-certificate-controller.validitron.io/expires`
+- `acm-certificate-controller.validitron.io/inherits-from`
+- `acm-certificate-controller.validitron.io/serial-number`
 
 The agent also recognizes the following user-configurable annotations on Certificate and Secret resources:
 
-- `acm-certificate-agent.validitron.io/enabled` - Enable/disable ACM import
-- `acm-certificate-agent.validitron.io/region` - Target AWS region for certificate import
+- `acm-certificate-controller.validitron.io/enabled` - Enable/disable ACM import
+- `acm-certificate-controller.validitron.io/region` - Comma-separated AWS regions for certificate import
 
 <br/>
 
